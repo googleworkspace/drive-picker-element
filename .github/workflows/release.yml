@@ -20,25 +20,29 @@ on:
   workflow_dispatch:
   repository_dispatch:
     types: [release]
+
+permissions: {}
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.number || github.ref }}
-  cancel-in-progress: true
-permissions:
-  contents: write
-  id-token: write
-  pull-requests: write
-  pages: write
+  cancel-in-progress: false
+
 jobs:
   release:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      pull-requests: write
+      pages: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           token: ${{ secrets.GOOGLEWORKSPACE_BOT_TOKEN }}
-      - uses: pnpm/action-setup@v3
+      - uses: pnpm/action-setup@a3252b78c470c02df07e9d59298aecedc3ccdd6d # v3
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           cache: "pnpm"
@@ -51,18 +55,138 @@ jobs:
       - uses: changesets/action@e0145edc7d9d8679003495b11f87bd8ef63c0cba # v1.5.3
         id: changesets
         env:
-          GITHUB_TOKEN: ${{secrets.GOOGLEWORKSPACE_BOT_TOKEN}}
-          NPM_TOKEN: ${{secrets.NPM_TOKEN}}
-          NPM_CONFIG_PROVENANCE: true
+          GITHUB_TOKEN: ${{ secrets.GOOGLEWORKSPACE_BOT_TOKEN }}
         with:
           version: pnpm run changeset:version
-          publish: pnpm run changeset:publish
+          publish: bash .github/scripts/pack-release.sh
           commit: "ci: Version Packages"
           title: "ci: Version Packages"
           setupGitUser: false
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+
+      - name: Check packed release artifacts
+        id: check_packed
+        shell: bash
+        run: |
+          set -euo pipefail
+          list_file="${RUNNER_TEMP}/npm-pack/packages.json"
+          if [ -f "${list_file}" ] && [ "$(jq 'length' "${list_file}")" -gt 0 ]; then
+            echo "has_packages=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_packages=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - if: steps.check_packed.outputs.has_packages == 'true'
+        name: Authenticate to Google Cloud for OSS Exit Gate
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+
+      - if: steps.check_packed.outputs.has_packages == 'true'
+        name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - if: steps.check_packed.outputs.has_packages == 'true'
+        name: Stage tarballs to Artifact Registry and trigger OSS Exit Gate
+        shell: bash
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          AR_PROJECT: oss-exit-gate-prod
+          AR_LOCATION: us
+          AR_REPO: drive-picker-element--npm
+          REGISTRY_HOST: us-npm.pkg.dev/oss-exit-gate-prod/drive-picker-element--npm
+          REGISTRY_URL: https://us-npm.pkg.dev/oss-exit-gate-prod/drive-picker-element--npm/
+          MANIFEST_BUCKET: gs://oss-exit-gate-prod-projects-bucket/drive-picker-element/npm/manifests
+        run: |
+          set -euo pipefail
+          umask 077
+
+          list_file="${RUNNER_TEMP}/npm-pack/packages.json"
+          npmrc_path="$(mktemp "${RUNNER_TEMP}/exit-gate-npmrc.XXXXXX")"
+          manifest_path="$(mktemp "${RUNNER_TEMP}/exit-gate-manifest.XXXXXX.json")"
+          trap 'rm -rf "${npmrc_path}" "${manifest_path}" "${RUNNER_TEMP}/npm-pack"' EXIT
+
+          ACCESS_TOKEN="$(gcloud auth print-access-token)"
+          if [ -z "${ACCESS_TOKEN}" ]; then
+            echo "::error::Failed to obtain OAuth access token from gcloud."
+            exit 1
+          fi
+          echo "::add-mask::${ACCESS_TOKEN}"
+
+          cat <<NPMRC > "${npmrc_path}"
+          registry=${REGISTRY_URL}
+          //${REGISTRY_HOST}/:_authToken=${ACCESS_TOKEN}
+          //${REGISTRY_HOST}/:always-auth=true
+          NPMRC
+
+          existing_pkgs_json="$(gcloud artifacts packages list \
+            --project="${AR_PROJECT}" \
+            --location="${AR_LOCATION}" \
+            --repository="${AR_REPO}" \
+            --format=json)"
+
+          while IFS=$'\t' read -r pkg_name pkg_version tarball; do
+            existing_pkg="$(printf '%s' "${existing_pkgs_json}" | jq -r --arg pkg "${pkg_name}" \
+              '.[] | select(.name == $pkg or (.name | endswith("/packages/" + $pkg)) or (.name | endswith("/packages/" + ($pkg | @uri)))) | .name')"
+            if [ -n "${existing_pkg}" ]; then
+              existing_ver="$(gcloud artifacts versions list \
+                --project="${AR_PROJECT}" \
+                --location="${AR_LOCATION}" \
+                --repository="${AR_REPO}" \
+                --package="${pkg_name}" \
+                --format=json | jq -r --arg ver "${pkg_version}" \
+                  '.[] | select(.name == $ver or (.name | endswith("/versions/" + $ver)) or (.name | endswith("/versions/" + ($ver | @uri)))) | .name')"
+              if [ -n "${existing_ver}" ]; then
+                gcloud artifacts versions delete "${pkg_version}" \
+                  --project="${AR_PROJECT}" \
+                  --location="${AR_LOCATION}" \
+                  --repository="${AR_REPO}" \
+                  --package="${pkg_name}" \
+                  --delete-tags \
+                  --quiet
+              fi
+            fi
+
+            NPM_CONFIG_USERCONFIG="${npmrc_path}" npm publish "${tarball}" \
+              --ignore-scripts \
+              --registry="${REGISTRY_URL}" \
+              --access public \
+              --provenance=false
+          done < <(jq -r '.[] | [.name, .version, .tarball] | @tsv' "${list_file}")
+
+          jq '{
+            publish_all: false,
+            publishing_groups: (
+              map(
+                (if (.name | test("^@[^/]+/[^/]+$"))
+                  then (.name | split("/") | { namespace: .[0], name: .[1] })
+                  else { namespace: "", name: .name }
+                end) + { version: .version }
+              )
+              | group_by(.namespace)
+              | map(
+                  (if .[0].namespace != "" then { namespace: .[0].namespace } else {} end) + {
+                    packages: map({ name, version })
+                  }
+                )
+            )
+          }' "${list_file}" > "${manifest_path}"
+
+          gcloud storage cp --if-generation-match=0 \
+            "${manifest_path}" \
+            "${MANIFEST_BUCKET}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+
+          echo "Release manifest uploaded. npm publication will complete asynchronously."
+
+      - if: steps.check_packed.outputs.has_packages == 'true'
+        name: Push release tags
+        run: |
+          pnpm exec changeset tag
+          git push --follow-tags
+
+      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: "packages/drive-picker-element/storybook-static"
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
